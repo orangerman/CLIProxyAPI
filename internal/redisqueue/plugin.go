@@ -219,6 +219,10 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 	if clientIP == "" {
 		clientIP = clientRequestMetadata.ClientIP
 	}
+	record.Stream = stream
+	if failed || !UsageStatisticsEnabled() {
+		record.GenerationDuration = 0
+	}
 	if errHistory := usagehistory.Record(record, clientIP); errHistory != nil {
 		log.WithError(errHistory).Warn("usage history could not persist a record")
 	}

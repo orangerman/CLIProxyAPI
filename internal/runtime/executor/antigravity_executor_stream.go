@@ -277,7 +277,7 @@ func (e *AntigravityExecutor) ExecuteStream(ctx context.Context, auth *cliproxya
 				if len(p) == 0 {
 					return true
 				}
-				reporter.ObserveResponseModel(p)
+				helps.ObserveGeminiTokenEvent(reporter, p)
 
 				p = e.resolveWebSearchGroundingURLs(ctx, auth, from, originalPayload, translated, p)
 				chunks := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, bytes.Clone(p), &param, claudeInputTokens)

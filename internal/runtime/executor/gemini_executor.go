@@ -528,7 +528,7 @@ func (e *GeminiExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 			if replayAccumulator != nil {
 				replayAccumulator.ObserveSSELine(line)
 			}
-			reporter.ObserveResponseModel(line)
+			helps.ObserveGeminiTokenEvent(reporter, line)
 			rawPayload := helps.JSONPayload(line)
 			if len(rawPayload) > 0 && len(pendingFilterPayload) > 0 && !ojson.ValidBytes(rawPayload) {
 				continue

@@ -789,9 +789,9 @@ func TestUsageReporterObserveTokenEvent_FastPathNonTokenAndToken(t *testing.T) {
 	}
 
 	// 2. First non-token event records firstPacketDuration, but does not mark TTFT set
-	reporter.ObserveTokenEvent(false)
+	reporter.observeTokenEvent(ttftMetadata)
 	if reporter.IsTTFTSet() {
-		t.Fatalf("ObserveTokenEvent(false) must not set TTFT")
+		t.Fatalf("a metadata event must not set TTFT")
 	}
 	if !reporter.IsFirstPacketSet() {
 		t.Fatalf("expected IsFirstPacketSet() == true")
@@ -799,22 +799,22 @@ func TestUsageReporterObserveTokenEvent_FastPathNonTokenAndToken(t *testing.T) {
 	firstPacketDuration := reporter.firstPacketDuration
 
 	// 3. Subsequent non-token event is a fast-path return and does not alter firstPacketDuration
-	reporter.ObserveTokenEvent(false)
+	reporter.observeTokenEvent(ttftMetadata)
 	if reporter.firstPacketDuration != firstPacketDuration {
-		t.Fatalf("subsequent ObserveTokenEvent(false) must preserve original firstPacketDuration")
+		t.Fatalf("subsequent a metadata event must preserve original firstPacketDuration")
 	}
 
 	// 4. Substantive token event sets effective TTFT
-	reporter.ObserveTokenEvent(true)
+	reporter.observeTokenEvent(ttftOutput)
 	if !reporter.IsTTFTSet() {
-		t.Fatalf("ObserveTokenEvent(true) must set IsTTFTSet() == true")
+		t.Fatalf("an output event must set IsTTFTSet() == true")
 	}
 	tokenTTFT := reporter.ttft
 
 	// 5. Subsequent token event is a fast-path return and does not alter TTFT
-	reporter.ObserveTokenEvent(true)
+	reporter.observeTokenEvent(ttftOutput)
 	if reporter.ttft != tokenTTFT {
-		t.Fatalf("subsequent ObserveTokenEvent(true) must not alter already recorded TTFT")
+		t.Fatalf("subsequent an output event must not alter already recorded TTFT")
 	}
 }
 
@@ -828,6 +828,53 @@ func TestUsageReporterBuildRecordIncludesRequestedModelAlias(t *testing.T) {
 	}
 	if record.Alias != "client-gpt" {
 		t.Fatalf("alias = %q, want %q", record.Alias, "client-gpt")
+	}
+}
+
+func TestGenerationDurationUsesOutputEvents(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		observe  func(*UsageReporter, []byte)
+		output   string
+		terminal string
+	}{
+		{"responses", ObserveResponsesTokenEvent, `{"type":"response.output_text.delta","delta":"token"}`, `{"type":"response.completed"}`},
+		{"chat", ObserveChatTokenEvent, `{"choices":[{"delta":{"content":"token"}}]}`, `{"choices":[{"finish_reason":"stop"}]}`},
+		{"claude", ObserveClaudeTokenEvent, `{"type":"content_block_delta","delta":{"text":"token"}}`, `{"type":"message_stop"}`},
+		{"gemini", ObserveGeminiTokenEvent, `{"candidates":[{"content":{"parts":[{"text":"token"}]}}]}`, `{"candidates":[{"finishReason":"STOP"}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fallback := NewUsageReporter(t.Context(), "test", "model", nil)
+			fallback.StartResponseTTFT()
+			tc.observe(fallback, []byte(tc.terminal))
+			if !fallback.IsTTFTSet() || fallback.buildRecord(usage.Detail{}, false).GenerationDuration != 0 {
+				t.Fatal("terminal fallback must preserve TTFT without recording generation time")
+			}
+
+			reporter := NewUsageReporter(t.Context(), "test", "model", nil)
+			reporter.StartResponseTTFT()
+			reporter.RecordFirstPacket()
+			tc.observe(reporter, []byte(tc.output))
+			firstTokenAt := reporter.firstTokenAt
+			tc.observe(reporter, []byte(tc.terminal))
+			if firstTokenAt.IsZero() || reporter.generationDuration(firstTokenAt.Add(time.Second)) != time.Second {
+				t.Fatal("generation time must start at the first output event")
+			}
+		})
+	}
+}
+
+func TestGenerationDurationPreservesFirstByteTTFT(t *testing.T) {
+	ctx := usage.WithStream(t.Context(), true)
+	reporter := NewUsageReporter(ctx, "claude", "model", nil)
+	reporter.setTTFT(40 * time.Millisecond)
+	ObserveClaudeTokenEvent(reporter, []byte(`{"type":"message_start"}`))
+	if !reporter.firstTokenAt.IsZero() {
+		t.Fatal("stream metadata must not start generation timing")
+	}
+	ObserveClaudeTokenEvent(reporter, []byte(`{"type":"content_block_delta","delta":{"text":"token"}}`))
+	if reporter.firstTokenAt.IsZero() || reporter.ttftDuration() != 40*time.Millisecond {
+		t.Fatal("the first output must start generation timing and preserve first-byte TTFT")
 	}
 }
 

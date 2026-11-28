@@ -10,9 +10,13 @@ import (
 // substantive output token content (such as text delta, thinking delta, or tool input delta).
 // It filters out message_start, ping, content_block_stop, and empty containers.
 func IsClaudeTokenEvent(payload []byte) bool {
+	return classifyClaudeTokenEvent(payload) != ttftMetadata
+}
+
+func classifyClaudeTokenEvent(payload []byte) ttftEvent {
 	payload = bytes.TrimSpace(payload)
 	if len(payload) == 0 {
-		return false
+		return ttftMetadata
 	}
 
 	// Strip "event: ..." line if present in multi-line SSE buffer
@@ -30,7 +34,7 @@ func IsClaudeTokenEvent(payload []byte) bool {
 		}
 		payload = bytes.TrimSpace(payload[prefixLen:])
 		if len(payload) == 0 {
-			return false
+			return ttftMetadata
 		}
 	}
 
@@ -40,50 +44,50 @@ func IsClaudeTokenEvent(payload []byte) bool {
 	case "content_block_delta":
 		delta := ojson.GetBytesNoCopy(payload, "delta")
 		if len(delta.Get("text").String()) > 0 {
-			return true
+			return ttftOutput
 		}
 		if len(delta.Get("thinking").String()) > 0 {
-			return true
+			return ttftOutput
 		}
 		if len(delta.Get("partial_json").String()) > 0 {
-			return true
+			return ttftOutput
 		}
 		if len(delta.Get("signature").String()) > 0 {
-			return true
+			return ttftOutput
 		}
-		return false
+		return ttftMetadata
 
 	// Initial block start when populated upfront
 	case "content_block_start":
 		cb := ojson.GetBytesNoCopy(payload, "content_block")
 		if len(cb.Get("text").String()) > 0 || len(cb.Get("thinking").String()) > 0 {
-			return true
+			return ttftOutput
 		}
-		return false
+		return ttftMetadata
 
 	// Terminal completion events fallback
 	case "message_delta":
-		return len(ojson.GetBytesNoCopy(payload, "delta.stop_reason").String()) > 0
+		return ttftEventIf(len(ojson.GetBytesNoCopy(payload, "delta.stop_reason").String()) > 0, ttftFallback)
 	case "message_stop", "error":
-		return true
+		return ttftFallback
 
 	// Handshake metadata and container boundaries
 	case "message_start", "ping", "content_block_stop":
-		return false
+		return ttftMetadata
 
 	default:
 		// Non-streaming / complete message payload fallback
 		if ojson.GetBytesNoCopy(payload, "content").IsArray() {
 			for _, block := range ojson.GetBytesNoCopy(payload, "content").Array() {
 				if len(block.Get("text").String()) > 0 || len(block.Get("thinking").String()) > 0 {
-					return true
+					return ttftFallback
 				}
 				if block.Get("type").String() == "tool_use" && len(block.Get("name").String()) > 0 {
-					return true
+					return ttftFallback
 				}
 			}
 		}
-		return false
+		return ttftMetadata
 	}
 }
 
@@ -97,8 +101,8 @@ func ObserveClaudeTokenEvent(reporter *UsageReporter, payload []byte) {
 	if reporter == nil || len(payload) == 0 {
 		return
 	}
-	if reporter.IsTTFTSet() {
+	if !reporter.needsTokenTiming() {
 		return
 	}
-	reporter.ObserveTokenEvent(IsClaudeTokenEvent(payload))
+	reporter.observeTokenEvent(classifyClaudeTokenEvent(payload))
 }

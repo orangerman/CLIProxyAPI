@@ -10,9 +10,13 @@ import (
 // payload carries an actual output token, reasoning trace, tool call argument, or multimodal delta,
 // according to the official Responses API streaming / websocket specification plus Codex-compatible private events.
 func IsResponsesTokenEvent(payload []byte) bool {
+	return classifyResponsesTokenEvent(payload) != ttftMetadata
+}
+
+func classifyResponsesTokenEvent(payload []byte) ttftEvent {
 	payload = bytes.TrimSpace(payload)
 	if len(payload) == 0 {
-		return false
+		return ttftMetadata
 	}
 
 	// Handle SSE line format (e.g., "data: {...}")
@@ -23,7 +27,7 @@ func IsResponsesTokenEvent(payload []byte) bool {
 		}
 		payload = bytes.TrimSpace(payload[prefixLen:])
 		if len(payload) == 0 {
-			return false
+			return ttftMetadata
 		}
 	}
 
@@ -42,62 +46,62 @@ func IsResponsesTokenEvent(payload []byte) bool {
 		"response.shell_call_command.delta",
 		"response.refusal.delta",
 		"response.audio.transcript.delta":
-		return len(ojson.GetBytesNoCopy(payload, "delta").String()) > 0
+		return ttftEventIf(len(ojson.GetBytesNoCopy(payload, "delta").String()) > 0, ttftOutput)
 
 	// Multimodal streaming deltas (audio and image generation preview)
 	case "response.audio.delta":
-		return len(ojson.GetBytesNoCopy(payload, "delta").String()) > 0 || len(ojson.GetBytesNoCopy(payload, "data").String()) > 0
+		return ttftEventIf(len(ojson.GetBytesNoCopy(payload, "delta").String()) > 0 || len(ojson.GetBytesNoCopy(payload, "data").String()) > 0, ttftOutput)
 	case "response.image_generation_call.partial_image":
-		return len(ojson.GetBytesNoCopy(payload, "partial_image_b64").String()) > 0
+		return ttftEventIf(len(ojson.GetBytesNoCopy(payload, "partial_image_b64").String()) > 0, ttftOutput)
 
 	// Shell call command added event when command is populated upfront
 	case "response.shell_call_command.added":
-		return len(ojson.GetBytesNoCopy(payload, "command").String()) > 0
+		return ttftEventIf(len(ojson.GetBytesNoCopy(payload, "command").String()) > 0, ttftOutput)
 
 	// Single-chunk / non-stream completed items
 	case "response.reasoning_summary_text.done",
 		"response.reasoning_text.done",
 		"response.output_text.done":
-		return len(ojson.GetBytesNoCopy(payload, "text").String()) > 0
+		return ttftEventIf(len(ojson.GetBytesNoCopy(payload, "text").String()) > 0, ttftFallback)
 	case "response.refusal.done":
-		return len(ojson.GetBytesNoCopy(payload, "refusal").String()) > 0
+		return ttftEventIf(len(ojson.GetBytesNoCopy(payload, "refusal").String()) > 0, ttftFallback)
 	case "response.function_call_arguments.done",
 		"response.mcp_call_arguments.done":
-		return len(ojson.GetBytesNoCopy(payload, "arguments").String()) > 0
+		return ttftEventIf(len(ojson.GetBytesNoCopy(payload, "arguments").String()) > 0, ttftFallback)
 	case "response.custom_tool_call_input.done":
-		return len(ojson.GetBytesNoCopy(payload, "input").String()) > 0
+		return ttftEventIf(len(ojson.GetBytesNoCopy(payload, "input").String()) > 0, ttftFallback)
 	case "response.code_interpreter_call_code.done":
-		return len(ojson.GetBytesNoCopy(payload, "code").String()) > 0
+		return ttftEventIf(len(ojson.GetBytesNoCopy(payload, "code").String()) > 0, ttftFallback)
 	case "response.shell_call_command.done":
-		return len(ojson.GetBytesNoCopy(payload, "command").String()) > 0
+		return ttftEventIf(len(ojson.GetBytesNoCopy(payload, "command").String()) > 0, ttftFallback)
 	case "response.reasoning_summary_part.done":
-		return len(ojson.GetBytesNoCopy(payload, "part.text").String()) > 0
+		return ttftEventIf(len(ojson.GetBytesNoCopy(payload, "part.text").String()) > 0, ttftFallback)
 	case "response.content_part.done":
-		return len(ojson.GetBytesNoCopy(payload, "part.text").String()) > 0 || len(ojson.GetBytesNoCopy(payload, "part.refusal").String()) > 0
+		return ttftEventIf(len(ojson.GetBytesNoCopy(payload, "part.text").String()) > 0 || len(ojson.GetBytesNoCopy(payload, "part.refusal").String()) > 0, ttftFallback)
 	case "response.output_item.done":
 		itemType := ojson.GetBytesNoCopy(payload, "item.type").String()
 		switch itemType {
 		case "function_call":
-			return len(ojson.GetBytesNoCopy(payload, "item.arguments").String()) > 0
+			return ttftEventIf(len(ojson.GetBytesNoCopy(payload, "item.arguments").String()) > 0, ttftFallback)
 		case "custom_tool_call":
-			return len(ojson.GetBytesNoCopy(payload, "item.input").String()) > 0
+			return ttftEventIf(len(ojson.GetBytesNoCopy(payload, "item.input").String()) > 0, ttftFallback)
 		case "reasoning":
 			for _, field := range []string{"item.summary", "item.content"} {
 				for _, part := range ojson.GetBytesNoCopy(payload, field).Array() {
 					text := part.Get("text")
 					if text.Type == ojson.String && text.String() != "" {
-						return true
+						return ttftFallback
 					}
 				}
 			}
 		case "message":
 			for _, content := range ojson.GetBytesNoCopy(payload, "item.content").Array() {
 				if len(content.Get("text").String()) > 0 || len(content.Get("refusal").String()) > 0 {
-					return true
+					return ttftFallback
 				}
 			}
 		}
-		return false
+		return ttftMetadata
 
 	// Terminal events fallback to guarantee TTFT is never missed on truncated, failed, or fast turns
 	case "response.completed",
@@ -105,11 +109,11 @@ func IsResponsesTokenEvent(payload []byte) bool {
 		"response.incomplete",
 		"response.failed",
 		"error":
-		return true
+		return ttftFallback
 
 	// All other container lifecycles (added, created, in_progress, search state machines, metadata)
 	default:
-		return false
+		return ttftMetadata
 	}
 }
 
@@ -123,8 +127,8 @@ func ObserveResponsesTokenEvent(reporter *UsageReporter, payload []byte) {
 	if reporter == nil || len(payload) == 0 {
 		return
 	}
-	if reporter.IsTTFTSet() {
+	if !reporter.needsTokenTiming() {
 		return
 	}
-	reporter.ObserveTokenEvent(IsResponsesTokenEvent(payload))
+	reporter.observeTokenEvent(classifyResponsesTokenEvent(payload))
 }

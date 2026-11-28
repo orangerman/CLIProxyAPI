@@ -4,7 +4,6 @@ package usagehistory
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
 
@@ -26,6 +26,7 @@ type Store struct {
 	dir         string
 	mu          sync.Mutex
 	writeFailed atomic.Bool
+	liveTPS     [liveWindowSeconds]tpsBucket
 }
 
 var current atomic.Pointer[Store]
@@ -53,6 +54,7 @@ type journalRecord struct {
 	Failed       bool                     `json:"failed"`
 	Tokens       coreusage.TokenBreakdown `json:"tokens"`
 	ClientIP     string                   `json:"client_ip,omitempty"`
+	GenerationNS time.Duration            `json:"generation_ns,omitempty"`
 }
 
 // NormalizeClientIP uses one representation for IPv4, IPv6 and mapped IPv4 addresses.
@@ -84,9 +86,14 @@ func (s *Store) Append(record coreusage.Record, clientIP string) error {
 	if tier == "" {
 		tier = record.ServiceTier
 	}
-	payload, err := json.Marshal(journalRecord{Timestamp: timestamp.UTC(), Model: model,
+	entry := journalRecord{Timestamp: timestamp.UTC(), Model: model,
 		PricingModel: strings.TrimSpace(record.ResponseModel), ServiceTier: tier,
-		Failed: record.Failed, Tokens: detail.TokenBreakdown, ClientIP: NormalizeClientIP(clientIP)})
+		Failed: record.Failed, Tokens: detail.TokenBreakdown, ClientIP: NormalizeClientIP(clientIP)}
+	if record.Stream && !record.Failed && coreusage.GenerateEnabled(record.Generate) &&
+		record.GenerationDuration > 0 && detail.TokenBreakdown.Output.TotalTokens > 1 {
+		entry.GenerationNS = record.GenerationDuration
+	}
+	payload, err := json.Marshal(entry)
 	if err != nil {
 		return err
 	}
@@ -102,7 +109,13 @@ func (s *Store) Append(record coreusage.Record, clientIP string) error {
 	}
 	_, errWrite := file.Write(payload)
 	errClose := file.Close()
-	return errors.Join(errWrite, errClose)
+	if err = errors.Join(errWrite, errClose); err != nil {
+		return err
+	}
+	if entry.GenerationNS > 0 {
+		s.addLiveTPS(timestamp.Add(record.Latency), entry)
+	}
+	return nil
 }
 
 // ModelUsage reports disjoint token categories; reasoning is already included in output.
@@ -147,44 +160,46 @@ func (s *Store) Query(ctx context.Context, from, to time.Time, clientIP string) 
 			return result, errors.New("invalid client IP")
 		}
 	}
-	if s.writeFailed.Load() {
-		return result, errors.New("usage history write failed")
-	}
-	if errContext := ctx.Err(); errContext != nil {
-		return result, errContext
-	}
 	if !from.Before(to) || to.Sub(from) > 366*24*time.Hour {
 		return result, errors.New("usage range must be positive and at most 366 days")
 	}
-	files, err := os.ReadDir(s.dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return result, nil
-	}
-	if err != nil {
-		return result, err
-	}
 	byModel := make(map[string]*ModelUsage)
 	clientIPs := make(map[string]bool)
-	for _, entry := range files {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".jsonl") {
-			continue
+	historyStart, err := s.readRange(ctx, from, to, func(record journalRecord) {
+		ip := NormalizeClientIP(record.ClientIP)
+		if ip != "" {
+			clientIPs[ip] = true
 		}
-		day, errDay := time.Parse("2006-01-02", strings.TrimSuffix(entry.Name(), ".jsonl"))
-		if errDay != nil {
-			continue
+		if clientIP != "" && ip != clientIP {
+			return
 		}
-		if result.HistoryStart == "" {
-			result.HistoryStart = day.Format("2006-01-02")
+		model := byModel[record.Model]
+		if model == nil {
+			model = &ModelUsage{Model: record.Model}
+			byModel[record.Model] = model
 		}
-		if !day.Before(to) || !day.AddDate(0, 0, 1).After(from) {
-			continue
+		model.Requests++
+		if record.Failed {
+			model.Failed++
 		}
-		if err = ctx.Err(); err != nil {
-			return result, err
+		tokens := record.Tokens
+		model.InputTokens += tokens.Input.TotalTokens
+		model.OutputTokens += tokens.Output.TotalTokens
+		model.CacheReadTokens += tokens.Input.CacheReadTokens
+		model.CacheWriteTokens += tokens.Input.CacheWriteTokens
+		model.ReasoningTokens += tokens.Output.ReasoningTokens
+		model.UnclassifiedTokens += tokens.UnclassifiedTokens
+		model.TotalTokens += tokens.TotalTokens
+		cost, known := estimateCost(record)
+		if known {
+			model.EstimatedCostUSD += cost
+		} else {
+			model.UnpricedRequests++
 		}
-		if err = s.readDay(ctx, entry.Name(), from, to, clientIP, clientIPs, byModel); err != nil {
-			return result, err
-		}
+	})
+	result.HistoryStart = historyStart
+	if err != nil {
+		return result, err
 	}
 	for _, model := range byModel {
 		result.Models = append(result.Models, *model)
@@ -203,7 +218,47 @@ func (s *Store) Query(ctx context.Context, from, to time.Time, clientIP string) 
 	return result, nil
 }
 
-func (s *Store) readDay(ctx context.Context, name string, from, to time.Time, clientIP string, clientIPs map[string]bool, byModel map[string]*ModelUsage) error {
+func (s *Store) readRange(ctx context.Context, from, to time.Time, visit func(journalRecord)) (string, error) {
+	if s.writeFailed.Load() {
+		return "", errors.New("usage history write failed")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	files, err := os.ReadDir(s.dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	var historyStart string
+	for _, entry := range files {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".jsonl") {
+			continue
+		}
+		date := strings.TrimSuffix(entry.Name(), ".jsonl")
+		day, errDay := time.Parse(time.DateOnly, date)
+		if errDay != nil {
+			continue
+		}
+		if historyStart == "" {
+			historyStart = date
+		}
+		if !day.Before(to) || !day.AddDate(0, 0, 1).After(from) {
+			continue
+		}
+		if errRead := s.readDay(ctx, entry.Name(), from, to, visit); errRead != nil {
+			return historyStart, errRead
+		}
+	}
+	return historyStart, nil
+}
+
+func (s *Store) readDay(ctx context.Context, name string, from, to time.Time, visit func(journalRecord)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// Snapshot the complete file size under the append lock. Reading does not hold up the sink.
 	s.mu.Lock()
 	file, err := os.Open(filepath.Join(s.dir, name))
@@ -235,36 +290,7 @@ func (s *Store) readDay(ctx context.Context, name string, from, to time.Time, cl
 		if record.Timestamp.Before(from) || !record.Timestamp.Before(to) {
 			continue
 		}
-		ip := NormalizeClientIP(record.ClientIP)
-		if ip != "" {
-			clientIPs[ip] = true
-		}
-		if clientIP != "" && ip != clientIP {
-			continue
-		}
-		model := byModel[record.Model]
-		if model == nil {
-			model = &ModelUsage{Model: record.Model}
-			byModel[record.Model] = model
-		}
-		model.Requests++
-		if record.Failed {
-			model.Failed++
-		}
-		tokens := record.Tokens
-		model.InputTokens += tokens.Input.TotalTokens
-		model.OutputTokens += tokens.Output.TotalTokens
-		model.CacheReadTokens += tokens.Input.CacheReadTokens
-		model.CacheWriteTokens += tokens.Input.CacheWriteTokens
-		model.ReasoningTokens += tokens.Output.ReasoningTokens
-		model.UnclassifiedTokens += tokens.UnclassifiedTokens
-		model.TotalTokens += tokens.TotalTokens
-		cost, known := estimateCost(record)
-		if known {
-			model.EstimatedCostUSD += cost
-		} else {
-			model.UnpricedRequests++
-		}
+		visit(record)
 	}
 	return scanner.Err()
 }

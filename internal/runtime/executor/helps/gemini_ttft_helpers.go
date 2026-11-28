@@ -10,9 +10,13 @@ import (
 // substantive output token content (such as text parts, thought traces, or function calls).
 // It filters out metadata-only chunks (e.g. standalone usageMetadata) and empty parts.
 func IsGeminiTokenEvent(payload []byte) bool {
+	return classifyGeminiTokenEvent(payload) != ttftMetadata
+}
+
+func classifyGeminiTokenEvent(payload []byte) ttftEvent {
 	payload = bytes.TrimSpace(payload)
 	if len(payload) == 0 {
-		return false
+		return ttftMetadata
 	}
 
 	// Strip "data:" SSE prefix if present
@@ -23,13 +27,13 @@ func IsGeminiTokenEvent(payload []byte) bool {
 		}
 		payload = bytes.TrimSpace(payload[prefixLen:])
 		if len(payload) == 0 {
-			return false
+			return ttftMetadata
 		}
 	}
 
 	// Terminal error fallback
 	if ojson.GetBytesNoCopy(payload, "error.message").Exists() || ojson.GetBytesNoCopy(payload, "error").Exists() || ojson.GetBytesNoCopy(payload, "response.error").Exists() {
-		return true
+		return ttftFallback
 	}
 
 	candidatesNode := ojson.GetBytesNoCopy(payload, "candidates")
@@ -38,37 +42,37 @@ func IsGeminiTokenEvent(payload []byte) bool {
 	}
 	candidates := candidatesNode.Array()
 	if len(candidates) == 0 {
-		return false
+		return ttftMetadata
 	}
 
 	for _, candidate := range candidates {
+		// A first frame that already contains the finish reason supplies TTFT only.
+		finished := candidate.Get("finishReason").String() != ""
+		if finished {
+			return ttftFallback
+		}
 		// Inspect content parts
 		parts := candidate.Get("content.parts").Array()
 		for _, part := range parts {
 			if len(part.Get("text").String()) > 0 {
-				return true
+				return ttftOutput
 			}
 			if len(part.Get("thoughtText").String()) > 0 {
-				return true
+				return ttftOutput
 			}
 			if thought := part.Get("thought"); thought.Type == ojson.String && len(thought.String()) > 0 {
-				return true
+				return ttftOutput
 			}
 			if len(part.Get("functionCall.name").String()) > 0 {
-				return true
+				return ttftOutput
 			}
 			if len(part.Get("inlineData.data").String()) > 0 {
-				return true
+				return ttftOutput
 			}
-		}
-
-		// Terminal finishReason fallback (e.g., STOP, MAX_TOKENS, SAFETY)
-		if len(candidate.Get("finishReason").String()) > 0 {
-			return true
 		}
 	}
 
-	return false
+	return ttftMetadata
 }
 
 // ObserveGeminiTokenEvent inspects a Google Gemini / Antigravity streaming chunk and records TTFT
@@ -81,8 +85,8 @@ func ObserveGeminiTokenEvent(reporter *UsageReporter, payload []byte) {
 	if reporter == nil || len(payload) == 0 {
 		return
 	}
-	if reporter.IsTTFTSet() {
+	if !reporter.needsTokenTiming() {
 		return
 	}
-	reporter.ObserveTokenEvent(IsGeminiTokenEvent(payload))
+	reporter.observeTokenEvent(classifyGeminiTokenEvent(payload))
 }

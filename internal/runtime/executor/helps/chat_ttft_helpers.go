@@ -10,14 +10,18 @@ import (
 // carries substantive output token content (such as text delta, reasoning content, or tool call arguments).
 // It filters out container metadata, role announcements, and empty delta frames.
 func IsChatTokenEvent(payload []byte) bool {
+	return classifyChatTokenEvent(payload) != ttftMetadata
+}
+
+func classifyChatTokenEvent(payload []byte) ttftEvent {
 	payload = bytes.TrimSpace(payload)
 	if len(payload) == 0 {
-		return false
+		return ttftMetadata
 	}
 
 	// Handle SSE stream terminal marker
 	if bytes.Equal(payload, []byte("data: [DONE]")) || bytes.Equal(payload, []byte("[DONE]")) {
-		return true
+		return ttftFallback
 	}
 
 	// Handle SSE line format (e.g., "data: {...}")
@@ -28,21 +32,21 @@ func IsChatTokenEvent(payload []byte) bool {
 		}
 		payload = bytes.TrimSpace(payload[prefixLen:])
 		if len(payload) == 0 {
-			return false
+			return ttftMetadata
 		}
 		if bytes.Equal(payload, []byte("[DONE]")) {
-			return true
+			return ttftFallback
 		}
 	}
 
 	// Terminal error envelope fallback
 	if ojson.GetBytesNoCopy(payload, "error.message").Exists() || ojson.GetBytesNoCopy(payload, "error").Exists() {
-		return true
+		return ttftFallback
 	}
 
 	choices := ojson.GetBytesNoCopy(payload, "choices").Array()
 	if len(choices) == 0 {
-		return false
+		return ttftMetadata
 	}
 
 	for _, choice := range choices {
@@ -50,23 +54,23 @@ func IsChatTokenEvent(payload []byte) bool {
 		delta := choice.Get("delta")
 		if delta.Exists() {
 			if len(delta.Get("content").String()) > 0 {
-				return true
+				return ttftOutput
 			}
 			if len(delta.Get("reasoning_content").String()) > 0 {
-				return true
+				return ttftOutput
 			}
 			if len(delta.Get("reasoning").String()) > 0 {
-				return true
+				return ttftOutput
 			}
 			if len(delta.Get("refusal").String()) > 0 {
-				return true
+				return ttftOutput
 			}
 			for _, tc := range delta.Get("tool_calls").Array() {
 				if len(tc.Get("function.arguments").String()) > 0 || len(tc.Get("function.name").String()) > 0 {
-					return true
+					return ttftOutput
 				}
 				if len(tc.Get("custom.input").String()) > 0 {
-					return true
+					return ttftOutput
 				}
 			}
 		}
@@ -75,28 +79,28 @@ func IsChatTokenEvent(payload []byte) bool {
 		message := choice.Get("message")
 		if message.Exists() {
 			if len(message.Get("content").String()) > 0 {
-				return true
+				return ttftFallback
 			}
 			if len(message.Get("reasoning_content").String()) > 0 {
-				return true
+				return ttftFallback
 			}
 			if len(message.Get("refusal").String()) > 0 {
-				return true
+				return ttftFallback
 			}
 			for _, tc := range message.Get("tool_calls").Array() {
 				if len(tc.Get("function.arguments").String()) > 0 || len(tc.Get("function.name").String()) > 0 {
-					return true
+					return ttftFallback
 				}
 			}
 		}
 
 		// Finish reason terminal fallback
 		if len(choice.Get("finish_reason").String()) > 0 {
-			return true
+			return ttftFallback
 		}
 	}
 
-	return false
+	return ttftMetadata
 }
 
 // ObserveChatTokenEvent inspects an OpenAI Chat Completions chunk and records TTFT if the frame
@@ -109,8 +113,8 @@ func ObserveChatTokenEvent(reporter *UsageReporter, payload []byte) {
 	if reporter == nil || len(payload) == 0 {
 		return
 	}
-	if reporter.IsTTFTSet() {
+	if !reporter.needsTokenTiming() {
 		return
 	}
-	reporter.ObserveTokenEvent(IsChatTokenEvent(payload))
+	reporter.observeTokenEvent(classifyChatTokenEvent(payload))
 }

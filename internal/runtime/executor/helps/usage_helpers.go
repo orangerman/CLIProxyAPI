@@ -64,6 +64,8 @@ type UsageReporter struct {
 	firstPacketSet       bool
 	ttftStart            time.Time
 	ttftSet              bool
+	ttftFromFirstByte    bool
+	firstTokenAt         time.Time
 	once                 sync.Once
 
 	responseModelMu sync.RWMutex
@@ -539,19 +541,38 @@ func (r *UsageReporter) IsFirstPacketSet() bool {
 
 // RecordFirstPacket records the arrival time of the first packet/chunk from upstream as a fallback.
 func (r *UsageReporter) RecordFirstPacket() {
-	r.ObserveTokenEvent(false)
+	r.observeTokenEvent(ttftMetadata)
 }
 
-// ObserveTokenEvent records the first packet fallback time on the first frame,
-// and if isToken is true, records the effective TTFT. It uses a fast-path
-// read check to return immediately with zero write lock contention once TTFT is set
-// or when subsequent non-token metadata frames arrive after the first packet.
-func (r *UsageReporter) ObserveTokenEvent(isToken bool) {
+type ttftEvent uint8
+
+const (
+	ttftMetadata ttftEvent = iota
+	ttftOutput
+	ttftFallback // A completed frame can supply TTFT without measuring generation speed.
+)
+
+func ttftEventIf(matches bool, event ttftEvent) ttftEvent {
+	if matches {
+		return event
+	}
+	return ttftMetadata
+}
+
+func (r *UsageReporter) needsTokenTiming() bool {
+	r.ttftMu.RLock()
+	defer r.ttftMu.RUnlock()
+	return !r.ttftSet || (r.stream && r.ttftFromFirstByte)
+}
+
+// observeTokenEvent takes a write lock only when recording new timing information.
+func (r *UsageReporter) observeTokenEvent(event ttftEvent) {
 	if r == nil {
 		return
 	}
 	r.ttftMu.RLock()
-	if r.ttftSet {
+	awaitingOutput := r.stream && r.ttftFromFirstByte && event != ttftMetadata
+	if r.ttftSet && !awaitingOutput {
 		r.ttftMu.RUnlock()
 		return
 	}
@@ -559,25 +580,35 @@ func (r *UsageReporter) ObserveTokenEvent(isToken bool) {
 	alreadyRecordedPacket := r.firstPacketSet
 	r.ttftMu.RUnlock()
 
-	if start.IsZero() {
+	if start.IsZero() && !awaitingOutput {
 		return
 	}
 
-	if !isToken && alreadyRecordedPacket {
+	if event == ttftMetadata && alreadyRecordedPacket {
 		return
 	}
 
 	r.ttftMu.Lock()
 	defer r.ttftMu.Unlock()
 	if r.ttftSet {
+		if r.stream && r.ttftFromFirstByte && event != ttftMetadata {
+			r.ttftFromFirstByte = false
+			if event == ttftOutput {
+				r.firstTokenAt = time.Now()
+			}
+		}
 		return
 	}
 	if !r.firstPacketSet {
 		r.firstPacketDuration = time.Since(start)
 		r.firstPacketSet = true
 	}
-	if isToken {
-		r.ttft = time.Since(start)
+	if event != ttftMetadata {
+		now := time.Now()
+		if event == ttftOutput {
+			r.firstTokenAt = now
+		}
+		r.ttft = now.Sub(start)
 		r.ttftSet = true
 		r.ttftStart = time.Time{}
 	}
@@ -614,6 +645,7 @@ func (r *UsageReporter) buildAdditionalModelRecord(model string, detail usage.De
 		return usage.Record{}, false
 	}
 	rec := r.buildRecordForModel(model, detail, false, usage.Failure{})
+	rec.GenerationDuration = 0
 	rec.RequestID = uuid.NewString()
 	if rec.HomeSelection != nil {
 		// Split billing details do not represent another scheduled request.
@@ -756,6 +788,11 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 	if model == r.model {
 		responseModel = r.ResponseModel()
 	}
+	now := time.Now()
+	latency := time.Duration(0)
+	if !r.requestedAt.IsZero() {
+		latency = max(0, now.Sub(r.requestedAt))
+	}
 	return usage.Record{
 		RequestID:            r.requestID,
 		TraceID:              r.traceID,
@@ -784,8 +821,9 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 		Generate:             usage.GenerateFlag(r.generate),
 		Stream:               r.stream,
 		RequestedAt:          r.requestedAt,
-		Latency:              r.latency(),
+		Latency:              latency,
 		TTFT:                 r.ttftDuration(),
+		GenerationDuration:   r.generationDuration(now),
 		Failed:               failed,
 		Fail:                 fail,
 		Detail:               detail,
@@ -835,15 +873,13 @@ func failFromErrorsWithRules(rules []internalconfig.RequestScopedErrorRule, errs
 	return usage.Failure{}
 }
 
-func (r *UsageReporter) latency() time.Duration {
-	if r == nil || r.requestedAt.IsZero() {
+func (r *UsageReporter) generationDuration(now time.Time) time.Duration {
+	r.ttftMu.RLock()
+	defer r.ttftMu.RUnlock()
+	if r.firstTokenAt.IsZero() {
 		return 0
 	}
-	latency := time.Since(r.requestedAt)
-	if latency < 0 {
-		return 0
-	}
-	return latency
+	return max(0, now.Sub(r.firstTokenAt))
 }
 
 func (r *UsageReporter) setTTFT(ttft time.Duration) {
@@ -860,6 +896,7 @@ func (r *UsageReporter) setTTFT(ttft time.Duration) {
 	}
 	r.ttft = ttft
 	r.ttftSet = true
+	r.ttftFromFirstByte = true
 	r.ttftStart = time.Time{}
 	r.ttftMu.Unlock()
 }

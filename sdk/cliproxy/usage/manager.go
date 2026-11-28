@@ -75,9 +75,11 @@ type Record struct {
 	RequestedAt time.Time
 	Latency     time.Duration
 	TTFT        time.Duration
-	Failed      bool
-	Fail        Failure
-	Detail      Detail
+	// GenerationDuration measures from the first recognized stream token to usage publication.
+	GenerationDuration time.Duration
+	Failed             bool
+	Fail               Failure
+	Detail             Detail
 	// ResponseHeaders stores a snapshot of upstream response headers for usage sinks.
 	ResponseHeaders http.Header
 }
