@@ -2721,3 +2721,32 @@ func TestFilterSSEUsageMetadataStaleTimerDoesNotDeleteNewerTraceEntry(t *testing
 		})
 	})
 }
+
+func TestStreamedToolCallsAfterFirstToken(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		observe    func(*UsageReporter, []byte)
+		text, tool string
+	}{
+		{"custom", ObserveResponsesTokenEvent, `{"type":"response.output_text.delta","delta":"custom_tool_call"}`, `data: {"type":"response.custom_tool_call_input.delta","delta":"args"}`},
+		{"function", ObserveResponsesTokenEvent, `{"type":"response.reasoning.delta","delta":"function_call"}`, `{"type":"response.output_item.done","item":{"type":"function_call","arguments":"{}"}}`},
+		{"chat", ObserveChatTokenEvent, `{"choices":[{"delta":{"content":"tool_calls","tool_calls":[]}}]}`, `{"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"{}"}}]}}]}`},
+		{"claude", ObserveClaudeTokenEvent, `{"type":"content_block_delta","delta":{"text":"tool_use"}}`, "event: content_block_start\n" + `data: {"type":"content_block_start","content_block":{"type":"tool_use"}}`},
+		{"gemini", ObserveGeminiTokenEvent, `{"candidates":[{"content":{"parts":[{"text":"functionCall"}]}}]}`, `{"response":{"candidates":[{"content":{"parts":[{"functionCall":{"name":"fetch"}}]}}]}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reporter := NewUsageReporter(usage.WithStream(t.Context(), true), "test", "model", nil)
+			reporter.StartResponseTTFT()
+			tc.observe(reporter, []byte(tc.text))
+			first := reporter.firstTokenAt
+			if first.IsZero() || reporter.buildRecord(usage.Detail{}, false).StreamedToolCall {
+				t.Fatal("text mentioning a tool must still count as text")
+			}
+			tc.observe(reporter, []byte(tc.tool))
+			tc.observe(reporter, []byte(tc.text))
+			if !reporter.buildRecord(usage.Detail{}, false).StreamedToolCall || !reporter.firstTokenAt.Equal(first) {
+				t.Fatal("tool flag must survive later text and preserve first-token timing")
+			}
+		})
+	}
+}

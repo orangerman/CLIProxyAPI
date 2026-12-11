@@ -114,7 +114,9 @@ func (s *Store) appendRecord(record coreusage.Record, clientIP, platform string)
 		if record.Latency > record.GenerationDuration {
 			entry.TTFT = record.Latency - record.GenerationDuration
 		}
-		if detail.TokenBreakdown.Output.TotalTokens > 1 {
+		// Tool arguments can arrive in one buffered burst. The provider reports
+		// output tokens for the entire turn, so mixed turns have no separate text TPS.
+		if entry.Tokens.Output.TotalTokens > 1 && !record.StreamedToolCall && !hasToolUsage(detail) {
 			entry.GenerationNS = record.GenerationDuration
 		}
 	}

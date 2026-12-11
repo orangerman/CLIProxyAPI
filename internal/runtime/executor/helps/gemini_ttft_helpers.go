@@ -75,18 +75,26 @@ func classifyGeminiTokenEvent(payload []byte) ttftEvent {
 	return ttftMetadata
 }
 
-// ObserveGeminiTokenEvent inspects a Google Gemini / Antigravity streaming chunk and records TTFT
-// if the frame represents the first meaningful token event. It records first-packet arrival time
-// as fallback and returns immediately with zero allocations once effective token TTFT is set.
+func hasGeminiToolEvent(payload []byte) bool {
+	if !bytes.Contains(payload, []byte(`"functionCall"`)) {
+		return false
+	}
+	event := jsonPayload(payload)
+	candidates := ojson.GetBytesNoCopy(event, "candidates")
+	if !candidates.Exists() {
+		candidates = ojson.GetBytesNoCopy(event, "response.candidates")
+	}
+	for _, candidate := range candidates.Array() {
+		for _, part := range candidate.Get("content.parts").Array() {
+			if part.Get("functionCall").IsObject() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ObserveGeminiTokenEvent tracks first-token timing and streamed tool calls.
 func ObserveGeminiTokenEvent(reporter *UsageReporter, payload []byte) {
-	if reporter != nil && len(payload) > 0 {
-		reporter.ObserveResponseModel(payload)
-	}
-	if reporter == nil || len(payload) == 0 {
-		return
-	}
-	if !reporter.needsTokenTiming() {
-		return
-	}
-	reporter.observeTokenEvent(classifyGeminiTokenEvent(payload))
+	reporter.observeStreamEvent(payload, hasGeminiToolEvent, classifyGeminiTokenEvent)
 }

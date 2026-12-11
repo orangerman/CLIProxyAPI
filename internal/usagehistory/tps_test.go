@@ -65,3 +65,61 @@ func TestTPSUsesQualifiedSamplesAndSurvivesRestart(t *testing.T) {
 	assertTPS(days[5].TPSPoint, 100.0/3.0, 2)
 	assertTPS(days[6].TPSPoint, 30, 2)
 }
+
+func TestToolCallsDoNotInflateTPS(t *testing.T) {
+	dir := t.TempDir()
+	store := New(dir)
+	now := time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC)
+	appendStream := func(model string, tokens int64, duration time.Duration, streamedTool bool, tools *coreusage.ToolUsageDetails) {
+		t.Helper()
+		record := coreusage.Record{
+			RequestedAt: now.Add(-10 * time.Second), Model: model, Stream: true,
+			Latency: time.Second + duration, GenerationDuration: duration, StreamedToolCall: streamedTool,
+			Detail: coreusage.Detail{
+				TokenBreakdown:   coreusage.NewSubsetTokenBreakdown(0, 0, 0, tokens, 0, tokens),
+				ToolUsageDetails: tools,
+			},
+		}
+		if err := store.Append(record, "192.0.2.1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const model = "gpt-6.3-astra"
+	appendStream(model, 345, 244*time.Millisecond, false, &coreusage.ToolUsageDetails{ToolCallsRequested: coreusage.Int64Ptr(1)})
+	appendStream("delta-only", 345, 244*time.Millisecond, true, nil)
+	appendStream("tool-only", 200, time.Millisecond, false, &coreusage.ToolUsageDetails{MCPCalls: coreusage.Int64Ptr(1)})
+	live, byModel, err := store.liveByModel(now)
+	if err != nil || live.TPS != nil || live.Samples != 0 || len(byModel) != 0 {
+		t.Fatalf("tool-only window: %+v %+v %v", live, byModel, err)
+	}
+	appendStream(model, 53, time.Second, false, &coreusage.ToolUsageDetails{ToolCallsExecuted: coreusage.Int64Ptr(0)})
+	check := func(point TPSPoint) {
+		t.Helper()
+		if point.TPS == nil || *point.TPS != 52 || point.Samples != 1 {
+			t.Fatalf("expected one 52 TPS sample, got %+v", point)
+		}
+	}
+	live, byModel, err = store.liveByModel(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(live)
+	check(byModel[model])
+	reopened := New(dir)
+	report, err := reopened.Query(t.Context(), now.Add(-time.Minute), now, "192.0.2.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(report.Days[0].TPSPoint)
+	check(report.Devices[0].TPSPoint)
+	check(report.Models[0].TPSPoint)
+	row := report.Models[0]
+	if row.Requests != 2 || row.OutputTokens != 398 || row.TTFTSamples != 2 || row.TTFTMillis != 1000 || row.EstimatedCostUSD <= 0 {
+		t.Fatalf("lost usage or timing: %+v", row)
+	}
+	days, err := reopened.queryDailyTPS(t.Context(), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(days[len(days)-1].TPSPoint)
+}

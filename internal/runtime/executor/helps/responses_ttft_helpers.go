@@ -2,6 +2,7 @@ package helps
 
 import (
 	"bytes"
+	"strings"
 
 	"github.com/MoeForge/moego/ojson"
 )
@@ -117,18 +118,25 @@ func classifyResponsesTokenEvent(payload []byte) ttftEvent {
 	}
 }
 
-// ObserveResponsesTokenEvent inspects a Responses API frame payload and records TTFT if the frame
-// represents the first meaningful token event. It records the first packet arrival time as a fallback
-// and exits immediately with zero allocations once effective token TTFT is set.
+func hasResponsesToolEvent(payload []byte) bool {
+	if !bytes.Contains(payload, []byte("_call")) {
+		return false
+	}
+	event := jsonPayload(payload)
+	switch ojson.GetBytesNoCopy(event, "type").String() {
+	case "response.output_item.added", "response.output_item.done":
+		return strings.HasSuffix(ojson.GetBytesNoCopy(event, "item.type").String(), "_call")
+	case "response.function_call_arguments.delta", "response.function_call_arguments.done",
+		"response.custom_tool_call_input.delta", "response.custom_tool_call_input.done",
+		"response.mcp_call_arguments.delta", "response.mcp_call_arguments.done",
+		"response.code_interpreter_call_code.delta", "response.code_interpreter_call_code.done",
+		"response.shell_call_command.added", "response.shell_call_command.delta", "response.shell_call_command.done":
+		return true
+	}
+	return false
+}
+
+// ObserveResponsesTokenEvent tracks first-token timing and streamed tool calls.
 func ObserveResponsesTokenEvent(reporter *UsageReporter, payload []byte) {
-	if reporter != nil && len(payload) > 0 {
-		reporter.ObserveResponseModel(payload)
-	}
-	if reporter == nil || len(payload) == 0 {
-		return
-	}
-	if !reporter.needsTokenTiming() {
-		return
-	}
-	reporter.observeTokenEvent(classifyResponsesTokenEvent(payload))
+	reporter.observeStreamEvent(payload, hasResponsesToolEvent, classifyResponsesTokenEvent)
 }

@@ -77,9 +77,11 @@ type Record struct {
 	TTFT        time.Duration
 	// GenerationDuration measures from the first recognized stream token to usage publication.
 	GenerationDuration time.Duration
-	Failed             bool
-	Fail               Failure
-	Detail             Detail
+	// StreamedToolCall identifies tool output even when the final usage omits tool counters.
+	StreamedToolCall bool
+	Failed           bool
+	Fail             Failure
+	Detail           Detail
 	// ResponseHeaders stores a snapshot of upstream response headers for usage sinks.
 	ResponseHeaders http.Header
 }

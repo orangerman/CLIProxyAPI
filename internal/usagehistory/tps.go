@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
 
 const (
@@ -19,6 +21,26 @@ type TPSPoint struct {
 type TPSDay struct {
 	Date string `json:"date"`
 	TPSPoint
+}
+
+func hasToolUsage(detail coreusage.Detail) bool {
+	if detail.WebSearchRequests != nil && *detail.WebSearchRequests > 0 {
+		return true
+	}
+	tools := detail.ToolUsageDetails
+	if tools == nil {
+		return false
+	}
+	for _, calls := range []*int64{
+		tools.ToolCallsRequested, tools.ToolCallsExecuted, tools.NumServerSideToolsUsed,
+		tools.WebSearchCalls, tools.WebFetchCalls, tools.XSearchCalls, tools.CodeExecutionCalls,
+		tools.FileSearchCalls, tools.MCPCalls, tools.DocumentSearchCalls, tools.ImageGenerationCalls,
+	} {
+		if calls != nil && *calls > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 type tpsTotal struct {

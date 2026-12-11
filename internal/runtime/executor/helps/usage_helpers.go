@@ -68,6 +68,7 @@ type UsageReporter struct {
 	ttftSet              bool
 	ttftFromFirstByte    bool
 	firstTokenAt         time.Time
+	streamedToolCall     atomic.Bool
 	once                 sync.Once
 
 	responseModelMu sync.RWMutex
@@ -573,6 +574,21 @@ func ttftEventIf(matches bool, event ttftEvent) ttftEvent {
 	return ttftMetadata
 }
 
+// Check for tool output even after the first token. A call can follow text or
+// reasoning and its arguments can arrive together in a single buffered burst.
+func (r *UsageReporter) observeStreamEvent(payload []byte, hasToolEvent func([]byte) bool, classify func([]byte) ttftEvent) {
+	if r == nil || len(payload) == 0 {
+		return
+	}
+	r.ObserveResponseModel(payload)
+	if !r.streamedToolCall.Load() && hasToolEvent(payload) {
+		r.streamedToolCall.Store(true)
+	}
+	if r.needsTokenTiming() {
+		r.observeTokenEvent(classify(payload))
+	}
+}
+
 func (r *UsageReporter) needsTokenTiming() bool {
 	r.ttftMu.RLock()
 	defer r.ttftMu.RUnlock()
@@ -841,6 +857,7 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 		Latency:              latency,
 		TTFT:                 r.ttftDuration(),
 		GenerationDuration:   r.generationDuration(now),
+		StreamedToolCall:     r.streamedToolCall.Load(),
 		Failed:               failed,
 		Fail:                 fail,
 		Detail:               detail,

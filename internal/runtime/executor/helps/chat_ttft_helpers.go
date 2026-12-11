@@ -103,18 +103,24 @@ func classifyChatTokenEvent(payload []byte) ttftEvent {
 	return ttftMetadata
 }
 
-// ObserveChatTokenEvent inspects an OpenAI Chat Completions chunk and records TTFT if the frame
-// represents the first meaningful token event. It records first-packet arrival time as fallback
-// and returns immediately with zero allocations once effective token TTFT is set.
+func hasChatToolEvent(payload []byte) bool {
+	if !bytes.Contains(payload, []byte("_call")) {
+		return false
+	}
+	for _, choice := range ojson.GetBytesNoCopy(jsonPayload(payload), "choices").Array() {
+		switch choice.Get("finish_reason").String() {
+		case "tool_calls", "function_call":
+			return true
+		}
+		delta := choice.Get("delta")
+		if delta.Get("function_call").IsObject() || len(delta.Get("tool_calls").Array()) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// ObserveChatTokenEvent tracks first-token timing and streamed tool calls.
 func ObserveChatTokenEvent(reporter *UsageReporter, payload []byte) {
-	if reporter != nil && len(payload) > 0 {
-		reporter.ObserveResponseModel(payload)
-	}
-	if reporter == nil || len(payload) == 0 {
-		return
-	}
-	if !reporter.needsTokenTiming() {
-		return
-	}
-	reporter.observeTokenEvent(classifyChatTokenEvent(payload))
+	reporter.observeStreamEvent(payload, hasChatToolEvent, classifyChatTokenEvent)
 }

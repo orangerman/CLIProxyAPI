@@ -91,18 +91,30 @@ func classifyClaudeTokenEvent(payload []byte) ttftEvent {
 	}
 }
 
-// ObserveClaudeTokenEvent inspects an Anthropic Messages SSE chunk and records TTFT if the frame
-// represents the first meaningful token event. It records first-packet arrival time as fallback
-// and returns immediately with zero allocations once effective token TTFT is set.
+func hasClaudeToolEvent(payload []byte) bool {
+	if !bytes.Contains(payload, []byte("tool_use")) && !bytes.Contains(payload, []byte("partial_json")) {
+		return false
+	}
+	event := bytes.TrimSpace(payload)
+	if bytes.HasPrefix(event, []byte("event:")) {
+		_, event, _ = bytes.Cut(event, []byte("\n"))
+	}
+	event = jsonPayload(event)
+	switch ojson.GetBytesNoCopy(event, "type").String() {
+	case "content_block_start":
+		switch ojson.GetBytesNoCopy(event, "content_block.type").String() {
+		case "tool_use", "server_tool_use", "mcp_tool_use":
+			return true
+		}
+	case "content_block_delta":
+		return ojson.GetBytesNoCopy(event, "delta.partial_json").Exists()
+	case "message_delta":
+		return ojson.GetBytesNoCopy(event, "delta.stop_reason").String() == "tool_use"
+	}
+	return false
+}
+
+// ObserveClaudeTokenEvent tracks first-token timing and streamed tool calls.
 func ObserveClaudeTokenEvent(reporter *UsageReporter, payload []byte) {
-	if reporter != nil && len(payload) > 0 {
-		reporter.ObserveResponseModel(payload)
-	}
-	if reporter == nil || len(payload) == 0 {
-		return
-	}
-	if !reporter.needsTokenTiming() {
-		return
-	}
-	reporter.observeTokenEvent(classifyClaudeTokenEvent(payload))
+	reporter.observeStreamEvent(payload, hasClaudeToolEvent, classifyClaudeTokenEvent)
 }
