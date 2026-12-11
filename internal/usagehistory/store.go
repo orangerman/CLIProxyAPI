@@ -2,15 +2,12 @@
 package usagehistory
 
 import (
-	"bufio"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net/netip"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,30 +20,43 @@ import (
 // Store writes one sanitized JSON line per execution, partitioned by UTC date.
 // Completed records survive restarts; queue consumers never remove these records.
 type Store struct {
-	dir         string
-	mu          sync.Mutex
-	writeFailed atomic.Bool
-	liveTPS     [liveWindowSeconds]tpsBucket
+	dir             string
+	mu              sync.Mutex
+	writeFailed     atomic.Bool
+	liveTPS         [liveWindowSeconds]tpsBucket
+	cacheMu         sync.Mutex
+	cache           map[string]cachedDay
+	settingsMu      sync.Mutex
+	settings        *settings
+	lastMaintenance time.Time
 }
 
 var current atomic.Pointer[Store]
 
 // Configure selects storage beside the server config, independently of the usage queue.
 func Configure(dir string)  { current.Store(New(dir)) }
-func New(dir string) *Store { return &Store{dir: dir} }
+func New(dir string) *Store { return &Store{dir: dir, cache: make(map[string]cachedDay)} }
 
 // Record is called by the existing asynchronous usage sink, with the same statistics toggle.
 func Record(record coreusage.Record, clientIP string) error {
+	return RecordClient(record, clientIP, "")
+}
+
+func RecordClient(record coreusage.Record, clientIP, userAgent string) error {
 	store := current.Load()
 	if store == nil {
 		return nil
 	}
-	err := store.Append(record, clientIP)
+	err := store.appendRecord(record, clientIP, clientPlatform(userAgent))
 	store.writeFailed.Store(err != nil)
 	return err
 }
 
 type journalRecord struct {
+	Platform     string                   `json:"platform,omitempty"`
+	Failure      string                   `json:"failure,omitempty"`
+	TTFT         time.Duration            `json:"ttft_ns,omitempty"`
+	LongWrites   int64                    `json:"long_writes,omitempty"`
 	Timestamp    time.Time                `json:"timestamp"`
 	Model        string                   `json:"model"`
 	PricingModel string                   `json:"pricing_model,omitempty"`
@@ -67,6 +77,10 @@ func NormalizeClientIP(value string) string {
 }
 
 func (s *Store) Append(record coreusage.Record, clientIP string) error {
+	return s.appendRecord(record, clientIP, "")
+}
+
+func (s *Store) appendRecord(record coreusage.Record, clientIP, platform string) error {
 	if s == nil || s.dir == "" {
 		return errors.New("usage history storage unavailable")
 	}
@@ -89,9 +103,20 @@ func (s *Store) Append(record coreusage.Record, clientIP string) error {
 	entry := journalRecord{Timestamp: timestamp.UTC(), Model: model,
 		PricingModel: strings.TrimSpace(record.ResponseModel), ServiceTier: tier,
 		Failed: record.Failed, Tokens: detail.TokenBreakdown, ClientIP: NormalizeClientIP(clientIP)}
-	if record.Stream && !record.Failed && coreusage.GenerateEnabled(record.Generate) &&
-		record.GenerationDuration > 0 && detail.TokenBreakdown.Output.TotalTokens > 1 {
-		entry.GenerationNS = record.GenerationDuration
+	entry.Platform = platform
+	if detail.CacheCreation12hTokens != nil {
+		entry.LongWrites = max(0, min(*detail.CacheCreation12hTokens, entry.Tokens.Input.CacheWriteTokens))
+	}
+	if record.Failed {
+		entry.Failure = failureCategory(record.Fail.StatusCode)
+	}
+	if record.Stream && !record.Failed && coreusage.GenerateEnabled(record.Generate) && record.GenerationDuration > 0 {
+		if record.Latency > record.GenerationDuration {
+			entry.TTFT = record.Latency - record.GenerationDuration
+		}
+		if detail.TokenBreakdown.Output.TotalTokens > 1 {
+			entry.GenerationNS = record.GenerationDuration
+		}
 	}
 	payload, err := json.Marshal(entry)
 	if err != nil {
@@ -103,9 +128,27 @@ func (s *Store) Append(record coreusage.Record, clientIP string) error {
 	if err = os.MkdirAll(s.dir, 0700); err != nil {
 		return err
 	}
-	file, err := os.OpenFile(filepath.Join(s.dir, timestamp.UTC().Format("2006-01-02")+".jsonl"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	path := filepath.Join(s.dir, timestamp.UTC().Format(time.DateOnly)+".jsonl")
+	if err = s.restoreArchivedDay(path); err != nil {
+		return err
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0600)
 	if err != nil {
 		return err
+	}
+	// Keep the next execution separate if a previous write ended mid-record.
+	end, err := file.Seek(0, io.SeekEnd)
+	if err != nil {
+		return errors.Join(err, file.Close())
+	}
+	if end > 0 {
+		var last [1]byte
+		if _, err = file.ReadAt(last[:], end-1); err != nil {
+			return errors.Join(err, file.Close())
+		}
+		if last[0] != '\n' {
+			payload = append([]byte{'\n'}, payload...)
+		}
 	}
 	_, errWrite := file.Write(payload)
 	errClose := file.Close()
@@ -120,6 +163,17 @@ func (s *Store) Append(record coreusage.Record, clientIP string) error {
 
 // ModelUsage reports disjoint token categories; reasoning is already included in output.
 type ModelUsage struct {
+	EmptyRequests int64   `json:"empty_requests"`
+	Day           string  `json:"date,omitempty"`
+	ClientIP      string  `json:"client_ip,omitempty"`
+	Device        string  `json:"device,omitempty"`
+	TTFTMillis    float64 `json:"ttft_ms"`
+	TTFTSamples   int64   `json:"ttft_samples"`
+	TPSPoint
+	CacheSavings       float64          `json:"cache_savings_usd"`
+	Failures           map[string]int64 `json:"failures,omitempty"`
+	generation         tpsTotal
+	firstTokenNS       float64
 	Model              string  `json:"model"`
 	Requests           int64   `json:"requests"`
 	Failed             int64   `json:"failed"`
@@ -135,6 +189,9 @@ type ModelUsage struct {
 }
 
 type Summary struct {
+	Days         []ModelUsage `json:"days"`
+	Devices      []ModelUsage `json:"devices"`
+	Skipped      int64        `json:"skipped_records"`
 	From         time.Time    `json:"from"`
 	To           time.Time    `json:"to"`
 	Models       []ModelUsage `json:"models"`
@@ -150,147 +207,4 @@ func Query(ctx context.Context, from, to time.Time, clientIP string) (Summary, e
 		return Summary{}, errors.New("usage history storage unavailable")
 	}
 	return store.Query(ctx, from, to, clientIP)
-}
-
-func (s *Store) Query(ctx context.Context, from, to time.Time, clientIP string) (Summary, error) {
-	result := Summary{From: from, To: to, Models: []ModelUsage{}, PricingDate: PricingDate, ClientIPs: []string{}}
-	if clientIP != "" {
-		clientIP = NormalizeClientIP(clientIP)
-		if clientIP == "" {
-			return result, errors.New("invalid client IP")
-		}
-	}
-	if !from.Before(to) || to.Sub(from) > 366*24*time.Hour {
-		return result, errors.New("usage range must be positive and at most 366 days")
-	}
-	byModel := make(map[string]*ModelUsage)
-	clientIPs := make(map[string]bool)
-	historyStart, err := s.readRange(ctx, from, to, func(record journalRecord) {
-		ip := NormalizeClientIP(record.ClientIP)
-		if ip != "" {
-			clientIPs[ip] = true
-		}
-		if clientIP != "" && ip != clientIP {
-			return
-		}
-		model := byModel[record.Model]
-		if model == nil {
-			model = &ModelUsage{Model: record.Model}
-			byModel[record.Model] = model
-		}
-		model.Requests++
-		if record.Failed {
-			model.Failed++
-		}
-		tokens := record.Tokens
-		model.InputTokens += tokens.Input.TotalTokens
-		model.OutputTokens += tokens.Output.TotalTokens
-		model.CacheReadTokens += tokens.Input.CacheReadTokens
-		model.CacheWriteTokens += tokens.Input.CacheWriteTokens
-		model.ReasoningTokens += tokens.Output.ReasoningTokens
-		model.UnclassifiedTokens += tokens.UnclassifiedTokens
-		model.TotalTokens += tokens.TotalTokens
-		cost, known := estimateCost(record)
-		if known {
-			model.EstimatedCostUSD += cost
-		} else {
-			model.UnpricedRequests++
-		}
-	})
-	result.HistoryStart = historyStart
-	if err != nil {
-		return result, err
-	}
-	for _, model := range byModel {
-		result.Models = append(result.Models, *model)
-	}
-	for ip := range clientIPs {
-		result.ClientIPs = append(result.ClientIPs, ip)
-	}
-	sort.Strings(result.ClientIPs)
-	sort.Slice(result.Models, func(i, j int) bool {
-		a, b := result.Models[i], result.Models[j]
-		if a.TotalTokens != b.TotalTokens {
-			return a.TotalTokens > b.TotalTokens
-		}
-		return a.Model < b.Model
-	})
-	return result, nil
-}
-
-func (s *Store) readRange(ctx context.Context, from, to time.Time, visit func(journalRecord)) (string, error) {
-	if s.writeFailed.Load() {
-		return "", errors.New("usage history write failed")
-	}
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	files, err := os.ReadDir(s.dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	var historyStart string
-	for _, entry := range files {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".jsonl") {
-			continue
-		}
-		date := strings.TrimSuffix(entry.Name(), ".jsonl")
-		day, errDay := time.Parse(time.DateOnly, date)
-		if errDay != nil {
-			continue
-		}
-		if historyStart == "" {
-			historyStart = date
-		}
-		if !day.Before(to) || !day.AddDate(0, 0, 1).After(from) {
-			continue
-		}
-		if errRead := s.readDay(ctx, entry.Name(), from, to, visit); errRead != nil {
-			return historyStart, errRead
-		}
-	}
-	return historyStart, nil
-}
-
-func (s *Store) readDay(ctx context.Context, name string, from, to time.Time, visit func(journalRecord)) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	// Snapshot the complete file size under the append lock. Reading does not hold up the sink.
-	s.mu.Lock()
-	file, err := os.Open(filepath.Join(s.dir, name))
-	var size int64
-	if err == nil {
-		info, errStat := file.Stat()
-		err = errStat
-		if err == nil {
-			size = info.Size()
-		}
-	}
-	s.mu.Unlock()
-	if file != nil {
-		defer func() { _ = file.Close() }()
-	}
-	if err != nil {
-		return err
-	}
-	scanner := bufio.NewScanner(io.NewSectionReader(file, 0, size))
-	scanner.Buffer(make([]byte, 4096), 1024*1024)
-	for scanner.Scan() {
-		if err = ctx.Err(); err != nil {
-			return err
-		}
-		var record journalRecord
-		if err = json.Unmarshal(scanner.Bytes(), &record); err != nil {
-			return fmt.Errorf("invalid usage history in %s", name)
-		}
-		if record.Timestamp.Before(from) || !record.Timestamp.Before(to) {
-			continue
-		}
-		visit(record)
-	}
-	return scanner.Err()
 }

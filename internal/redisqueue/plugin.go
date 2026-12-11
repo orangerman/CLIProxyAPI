@@ -30,7 +30,8 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 		selectionID = coreusage.SelectionIDFromContext(ctx)
 	}
 	// Home scheduler completion feedback is needed even when local statistics are disabled.
-	if !Enabled() || (!UsageStatisticsEnabled() && (selectionID == "" || record.HomeSelection == nil)) {
+	statistics := UsageStatisticsEnabled()
+	if !Enabled() || (!statistics && (selectionID == "" || record.HomeSelection == nil)) {
 		return
 	}
 
@@ -216,16 +217,18 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 	if err != nil {
 		return
 	}
-	clientIP := strings.TrimSpace(clientRequestMetadata.ResolvedClientIP)
-	if clientIP == "" {
-		clientIP = clientRequestMetadata.ClientIP
-	}
-	record.Stream = stream
-	if failed || !UsageStatisticsEnabled() {
-		record.GenerationDuration = 0
-	}
-	if errHistory := usagehistory.Record(record, clientIP); errHistory != nil {
-		log.WithError(errHistory).Warn("usage history could not persist a record")
+	if statistics {
+		clientIP := strings.TrimSpace(clientRequestMetadata.ResolvedClientIP)
+		if clientIP == "" {
+			clientIP = clientRequestMetadata.ClientIP
+		}
+		record.Stream = stream
+		record.Failed = failed
+		record.Fail.StatusCode = fail.StatusCode
+		record.ServiceTier = serviceTier
+		if errHistory := usagehistory.RecordClient(record, clientIP, clientRequestMetadata.UserAgent); errHistory != nil {
+			log.WithError(errHistory).Warn("usage history could not persist a record")
+		}
 	}
 	Enqueue(payload)
 }

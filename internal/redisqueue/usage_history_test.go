@@ -33,3 +33,23 @@ func TestUsageHistoryCapturesResolvedIPWithoutTrustingRawForwardedHeader(t *test
 		}
 	})
 }
+
+func TestHistoryRespectsFinalStatusAndDisabledHomeFeedback(t *testing.T) {
+	withEnabledQueue(t, func() {
+		usagehistory.Configure(t.TempDir())
+		at := time.Now()
+		ctx := internallogging.WithResponseStatusHolder(t.Context())
+		internallogging.SetResponseStatus(ctx, 500)
+		plugin := &usageQueuePlugin{}
+		plugin.HandleUsage(ctx, coreusage.Record{RequestedAt: at, Model: "test"})
+		SetUsageStatisticsEnabled(false)
+		plugin.HandleUsage(ctx, coreusage.Record{RequestedAt: at, Model: "test", SelectionID: "home", HomeSelection: &coreusage.HomeSelection{}})
+		if len(PopOldest(10)) != 2 {
+			t.Fatal("Home feedback missing")
+		}
+		result, err := usagehistory.Query(ctx, at.Add(-time.Hour), at.Add(time.Hour), "")
+		if err != nil || len(result.Models) != 1 || result.Models[0].Requests != 1 || result.Models[0].Failures["upstream"] != 1 || result.Models[0].Failed != 1 {
+			t.Fatalf("summary: %+v, err: %v", result, err)
+		}
+	})
+}

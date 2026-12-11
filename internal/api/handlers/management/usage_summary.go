@@ -18,6 +18,16 @@ func (h *Handler) GetUsageSummary(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "from and to must be RFC3339 timestamps defining a positive range of at most 366 days"})
 		return
 	}
+	c.Header("Cache-Control", "no-store")
+	if zone := c.Query("time_zone"); zone != "" {
+		location, err := time.LoadLocation(zone)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid time_zone"})
+			return
+		}
+		from = from.In(location)
+		to = to.In(location)
+	}
 	clientIP := strings.TrimSpace(c.Query("client_ip"))
 	if clientIP != "" {
 		clientIP = usagehistory.NormalizeClientIP(clientIP)
@@ -33,6 +43,7 @@ func (h *Handler) GetUsageSummary(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"from": summary.From, "to": summary.To, "models": summary.Models,
+		"devices": summary.Devices, "days": summary.Days, "skipped_records": summary.Skipped,
 		"pricing_date": summary.PricingDate, "history_start": summary.HistoryStart,
 		"client_ip": clientIP, "client_ips": summary.ClientIPs,
 		"recording_enabled": redisqueue.Enabled() && redisqueue.UsageStatisticsEnabled(),

@@ -1,12 +1,13 @@
 package usagehistory
 
 import (
-	"regexp"
+	"github.com/MoeForge/moego/regexp"
 	"strings"
+	"time"
 )
 
 // PricingDate is the verification date of the bundled official USD/MTok list rates.
-const PricingDate = "2026-10-29"
+const PricingDate = "2026-12-12"
 
 // Sources: https://developers.openai.com/api/docs/pricing
 // https://platform.claude.com/docs/en/about-claude/pricing
@@ -22,6 +23,10 @@ type price struct {
 }
 
 var prices = map[string]price{
+	"gpt-6.3-astra":                      {8, 40, .4, 10, 272000, 2, 1.5, "openai"},
+	"gpt-6.2-astra":                      {8, 40, .4, 10, 272000, 2, 1.5, "openai"},
+	"gpt-6.2-sol":                        {2, 10, .1, 2.5, 272000, 2, 1.5, "openai"},
+	"gpt-5.6-luna":                       {.2, 1.2, .02, .25, 272000, 2, 1.5, "openai"},
 	"gpt-6-astra":                        {10, 50, 1, 12.5, 272000, 2, 1.5, "openai"},
 	"gpt-6.1-sol":                        {2, 10, .1, 2.5, 272000, 2, 1.5, "openai"},
 	"gpt-6-sol":                          {2, 10, .2, 2.5, 272000, 2, 1.5, "openai"},
@@ -59,29 +64,43 @@ var prices = map[string]price{
 
 var datedSnapshot = regexp.MustCompile(`-(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{8})$`)
 
-func modelPrice(model string) (price, bool) {
+type catalog struct {
+	rates   map[string]price
+	aliases map[string]string
+	date    string
+}
+
+var bundled = &catalog{rates: prices, date: PricingDate}
+
+func (c *catalog) lookup(model string) (string, price, bool) {
 	model = strings.ToLower(strings.TrimSpace(model))
-	if value, ok := prices[model]; ok {
-		return value, true
+	if alias := c.aliases[model]; alias != "" {
+		model = alias
 	}
-	value, ok := prices[datedSnapshot.ReplaceAllString(model, "")]
-	return value, ok
+	value, ok := c.rates[model]
+	if !ok {
+		model = datedSnapshot.ReplaceAllString(model, "")
+		value, ok = c.rates[model]
+	}
+	return model, value, ok
 }
 
 func estimateCost(record journalRecord) (float64, bool) {
+	cost, _, ok := bundled.estimate(record)
+	return cost, ok
+}
+
+func (c *catalog) estimate(record journalRecord) (float64, float64, bool) {
 	tokens := record.Tokens
-	if !tokens.Valid() || tokens.UnclassifiedTokens != 0 {
-		return 0, false
+	if !tokens.Valid() || tokens.UnclassifiedTokens != 0 || tokens.TotalTokens == 0 {
+		return 0, 0, false
 	}
-	if tokens.TotalTokens == 0 {
-		return 0, true
-	}
-	rate, known := modelPrice(record.PricingModel)
-	if !known {
-		rate, known = modelPrice(record.Model)
+	model, rate, known := c.lookup(record.PricingModel)
+	if !known && record.PricingModel == "" {
+		model, rate, known = c.lookup(record.Model)
 	}
 	if !known || (tokens.Input.CacheWriteTokens > 0 && rate.write == 0) {
-		return 0, false
+		return 0, 0, false
 	}
 	if rate.longAbove > 0 && tokens.Input.TotalTokens > rate.longAbove {
 		rate.input *= rate.longInput
@@ -101,20 +120,29 @@ func estimateCost(record journalRecord) (float64, bool) {
 		}
 	case "priority", "fast":
 		if rate.vendor != "openai" {
-			return 0, false
+			return 0, 0, false
 		}
 		factor, cacheFactor = 2, 2
 	case "ultrafast":
-		if !strings.HasPrefix(record.Model, "gpt-6") {
-			return 0, false
+		if !strings.HasPrefix(model, "gpt-6") || rate.vendor != "openai" {
+			return 0, 0, false
 		}
 		factor, cacheFactor = 6, 6
+		// The promotion ends at midnight Pacific time on March 1.
+		if (model == "gpt-6.2-astra" || model == "gpt-6.2-sol") && record.Timestamp.Before(time.Date(2027, 3, 1, 8, 0, 0, 0, time.UTC)) {
+			factor, cacheFactor = 3, 3
+		}
 	default:
-		return 0, false
+		return 0, 0, false
 	}
-	cost := (float64(tokens.Input.UncachedTokens)*rate.input*factor +
+	extraWrite := 0.0
+	if rate.vendor == "openai" {
+		extraWrite = float64(record.LongWrites) * rate.write * factor
+	}
+	cost := (extraWrite + float64(tokens.Input.UncachedTokens)*rate.input*factor +
 		float64(tokens.Input.CacheReadTokens)*rate.read*cacheFactor +
 		float64(tokens.Input.CacheWriteTokens)*rate.write*factor +
 		float64(tokens.Output.TotalTokens)*rate.output*factor) / 1_000_000
-	return cost, true
+	saved := float64(tokens.Input.CacheReadTokens) * max(0, rate.input*factor-rate.read*cacheFactor) / 1_000_000
+	return cost, saved, true
 }

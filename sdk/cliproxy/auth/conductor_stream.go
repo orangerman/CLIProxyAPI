@@ -263,6 +263,11 @@ func shouldRecordCanceledUpstreamError(provider string, err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
+	// A translated terminal error can reach the client before its accompanying
+	// failure chunk. Preserve this confirmed 502 even when the client then cancels.
+	if statusCodeFromError(err) == http.StatusBadGateway && errorCodeFromError(err) == ErrorCodeTransientTransport {
+		return true
+	}
 	if retryAfterFromError(err) != nil {
 		return true
 	}

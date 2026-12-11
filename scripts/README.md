@@ -51,3 +51,27 @@ archived for inspection, not imported into the new journal. New usage records
 are persisted beside the config in `.usage-history/` and survive later deployments.
 The script does not stop Redis or other services and rejects external storage or
 static-path overrides that require a different backup plan.
+
+## Dashboard settings
+
+The optional `usage-dashboard.json` beside `config.yaml` is read on each summary
+query. Keep it private. For example:
+
+```json
+{
+  "auto_update": true,
+  "devices": {"192.0.2.1": "Desk", "192.0.2.1/wsl": "WSL"},
+  "aliases": {"local-alias": "local-model"},
+  "prices": {"local-model": {"input": 1, "output": 5, "read": 0.1, "write": 1.25}}
+}
+```
+
+Prices are USD per million tokens. Use lowercase model names. Explicit prices
+override the cached OpenAI standard text rates and bundled rates for historical
+queries. Unknown rates are excluded from estimated costs. With `auto_update`
+enabled, a summary query triggers a background check of the public pricing page
+at most once per 24 hours per process. A failed check retains the last rates.
+
+Device rules match IP and optionally a platform hint (`mac`, `windows`, `linux`,
+`wsl`). Older records use IP alone. Daily journals older than 30 days are
+compressed after checksum verification and remain queryable.

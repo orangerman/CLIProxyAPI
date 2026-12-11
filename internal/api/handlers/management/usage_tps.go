@@ -28,12 +28,12 @@ func (h *Handler) GetUsageTPS(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"days": days})
 		return
 	}
-	point, err := usagehistory.LiveTPS(now)
+	point, models, err := usagehistory.LiveByModel(now)
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "usage history unavailable"})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
-		"live": point, "recording_enabled": redisqueue.Enabled() && redisqueue.UsageStatisticsEnabled(),
+		"models": models, "live": point, "recording_enabled": redisqueue.Enabled() && redisqueue.UsageStatisticsEnabled(),
 	})
 }
